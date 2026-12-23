@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import deque
+from dataclasses import asdict
 from datetime import datetime
 import os
 from pathlib import Path
@@ -11,22 +12,20 @@ import threading
 
 import PyQt5
 from PyQt5.QtCore import QCoreApplication, QLocale, Qt, QTimer
-from PyQt5.QtGui import QColor, QFont, QIcon, QTextCharFormat, QTextCursor
+from PyQt5.QtGui import QColor, QFont, QIcon, QTextCharFormat, QTextCursor, QTextDocument
 from PyQt5.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout,
-    QHBoxLayout, QLabel, QMainWindow, QPlainTextEdit, QPushButton,
-    QSpinBox, QSplitter, QVBoxLayout, QWidget,
+    QHBoxLayout, QLabel, QLineEdit, QMainWindow, QPlainTextEdit, QPushButton,
+    QSpinBox, QSplitter, QTextEdit, QVBoxLayout, QWidget,
 )
 
-from serial_core import DisplayBuffer, SerialSession, encode_send, export_records
+from serial_core import DisplayBuffer, RateMeter, SerialSession, encode_send, export_records, format_rate
 from display_format import StreamFormatter
 from serial_core import validate_baud
-from ui_text import english_text, error_text
+from ui_text import APP_NAME, VERSION, english_text, error_text
 from device_scan import scan_ports
 
 
-APP_NAME = "FreeBCI Serial Assistant"
-VERSION = "1.8.1"
 APP_ICON = Path(__file__).resolve().parent / "assets" / "app.ico"
 HISTORY_BYTES = 1024 * 1024
 
@@ -53,6 +52,7 @@ class MonitorWindow(QMainWindow):
         super().__init__()
         self.windows.add(self)
         self.session = SerialSession()
+        self.rate_meter = RateMeter()
         self.ui_events = queue.SimpleQueue()
         self.history = deque()
         self.history_bytes = 0
@@ -67,6 +67,7 @@ class MonitorWindow(QMainWindow):
         self.scan_stop = threading.Event()
         self.identities = {}
         self.active_port = ""
+        self.pending_open = None
         self.baud_pending = False
         self.exporting = False
         self.recording = False
@@ -113,16 +114,14 @@ class MonitorWindow(QMainWindow):
         self.refresh.setToolTip("Query supported FreeBCI USB devices. Busy ports and unknown interfaces are skipped. Click again to cancel.")
         self.refresh.clicked.connect(lambda: self.refresh_ports(identify=True))
         self.baud = combo(["1200", "2400", "4800", "9600", "19200", "38400", "57600", "115200", "230400", "460800", "921600", "1000000", "2000000"], "115200", True)
-        self.baud.setToolTip("Change the baud rate while connected, then click Apply. This changes the host port only.")
-        self.apply_baud = QPushButton("Apply")
-        self.apply_baud.setEnabled(False)
-        self.apply_baud.clicked.connect(self.apply_baudrate)
-        baud_panel = QWidget()
-        baud_layout = QHBoxLayout(baud_panel)
-        baud_layout.setContentsMargins(0, 0, 0, 0)
-        baud_layout.setSpacing(5)
-        baud_layout.addWidget(self.baud, 1)
-        baud_layout.addWidget(self.apply_baud)
+        self.baud.setToolTip("Open at the selected baud rate. While connected, select a rate or finish typing with Enter or Tab. The status shows the confirmed host setting.")
+        self.baud.setInsertPolicy(QComboBox.NoInsert)
+        self.baud.setCompleter(None)
+        self.baud.activated.connect(self.commit_baudrate)
+        self.baud.lineEdit().editingFinished.connect(self.commit_baudrate)
+        self.baud_label = QLabel("Baud rate (next open)")
+        self.baud.lineEdit().textEdited.connect(
+            lambda: self.baud_label.setText("Baud rate (editing)") if self.connected else None)
         self.bits = combo(["5", "6", "7", "8"], "8")
         self.parity = combo(["N None", "E Even", "O Odd", "M Mark", "S Space"])
         self.stopbits = combo(["1", "1.5", "2"])
@@ -131,9 +130,9 @@ class MonitorWindow(QMainWindow):
         self.open_button.setMinimumWidth(115)
         self.open_button.clicked.connect(self.toggle_port)
         labels = ["Port / device", "", "Baud rate", "Data bits", "Parity", "Stop bits", ""]
-        controls = [self.port, self.refresh, baud_panel, self.bits, self.parity, self.stopbits, self.open_button]
+        controls = [self.port, self.refresh, self.baud, self.bits, self.parity, self.stopbits, self.open_button]
         for col, (label, control) in enumerate(zip(labels, controls)):
-            grid.addWidget(QLabel(label), 0, col)
+            grid.addWidget(self.baud_label if control is self.baud else QLabel(label), 0, col)
             grid.addWidget(control, 1, col)
         grid.setColumnStretch(0, 3)
         grid.setColumnStretch(2, 1)
@@ -154,11 +153,14 @@ class MonitorWindow(QMainWindow):
         self.hex_columns.setValue(32)
         self.hex_columns.setSuffix(" bytes")
         self.hex_columns.setKeyboardTracking(False)
-        self.hex_columns.setToolTip("20-90 bytes per HEX row, default 32. Spaces, timestamps and direction headers are excluded.")
+        self.hex_columns.setToolTip("20-90 bytes per HEX row, default 32. Spaces and timestamps are excluded.")
         self.hex_columns.setEnabled(False)
         self.hex_view.toggled.connect(self.hex_columns.setEnabled)
         self.timestamps = QCheckBox("Timestamps")
         self.timestamps.setChecked(True)
+        self.show_sent = QCheckBox("Show sent bytes")
+        self.show_sent.setChecked(True)
+        self.show_sent.setToolTip("Show sent bytes in red. This setting only affects the display.")
         self.autoscroll = QCheckBox("Auto scroll")
         self.autoscroll.setChecked(True)
         self.encoding = combo(["UTF-8", "GB18030", "ASCII", "Latin-1"])
@@ -167,13 +169,14 @@ class MonitorWindow(QMainWindow):
         self.pause.toggled.connect(self.pause_display)
         self.clear = QPushButton("Clear cache")
         self.clear.clicked.connect(self.clear_history)
-        for widget in [self.hex_view, QLabel("Per row"), self.hex_columns, self.timestamps, self.autoscroll, QLabel("Encoding"), self.encoding]:
+        for widget in [self.hex_view, QLabel("Per row"), self.hex_columns, self.timestamps, self.show_sent,
+                       self.autoscroll, QLabel("Encoding"), self.encoding]:
             display_bar.addWidget(widget)
         display_bar.addStretch()
         display_bar.addWidget(self.pause)
         display_bar.addWidget(self.clear)
         layout.addLayout(display_bar)
-        for control in [self.hex_view, self.timestamps]:
+        for control in [self.hex_view, self.timestamps, self.show_sent]:
             control.toggled.connect(self.rebuild_display)
         self.encoding.currentTextChanged.connect(self.rebuild_display)
         self.hex_columns.valueChanged.connect(self.rebuild_display)
@@ -188,7 +191,43 @@ class MonitorWindow(QMainWindow):
         self.receive.setFont(data_font)
         self.receive.setLineWrapMode(QPlainTextEdit.NoWrap)
         self.receive.document().setMaximumBlockCount(4000)
-        splitter.addWidget(self.receive)
+        receive_panel = QWidget()
+        receive_layout = QVBoxLayout(receive_panel)
+        receive_layout.setContentsMargins(0, 0, 0, 0)
+        receive_layout.setSpacing(7)
+        search_bar = QHBoxLayout()
+        search_bar.setSpacing(7)
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText("Find in displayed data...  Ctrl+F")
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.setMaxLength(256)
+        self.search_edit.setToolTip("Literal search in the current display, including visible sent bytes. In HEX view, enter spaced bytes such as A0 01. Searches stay within a displayed line; hidden and evicted data is excluded.")
+        self.search_case = QCheckBox("Match case")
+        self.search_previous = QPushButton("Previous")
+        self.search_previous.setToolTip("Previous match (Shift+F3)")
+        self.search_next = QPushButton("Next")
+        self.search_next.setToolTip("Next match (Enter / F3)")
+        self.search_status = QLabel("Displayed data")
+        self.search_status.setObjectName("muted")
+        self.search_status.setMinimumWidth(100)
+        search_bar.addWidget(self.search_edit, 1)
+        for widget in (self.search_case, self.search_previous, self.search_next, self.search_status):
+            search_bar.addWidget(widget)
+        receive_layout.addLayout(search_bar)
+        receive_layout.addWidget(self.receive, 1)
+        splitter.addWidget(receive_panel)
+        self.search_timer = QTimer(self)
+        self.search_timer.setSingleShot(True)
+        self.search_timer.setInterval(180)
+        self.search_timer.timeout.connect(lambda: self.find_received(restart=True))
+        self.search_edit.textChanged.connect(self.search_changed)
+        self.search_case.toggled.connect(self.search_changed)
+        self.search_edit.returnPressed.connect(self.find_received)
+        self.search_previous.clicked.connect(lambda: self.find_received(backward=True))
+        self.search_next.clicked.connect(lambda: self.find_received())
+        self.receive.textChanged.connect(self.search_display_changed)
+        self.search_previous.setEnabled(False)
+        self.search_next.setEnabled(False)
         send_panel = QWidget()
         send_layout = QVBoxLayout(send_panel)
         send_layout.setContentsMargins(0, 7, 0, 0)
@@ -220,6 +259,11 @@ class MonitorWindow(QMainWindow):
         from PyQt5.QtGui import QKeySequence
         QShortcut(QKeySequence("Ctrl+Return"), self, activated=self.send_data)
         QShortcut(QKeySequence("Ctrl+Enter"), self, activated=self.send_data)
+        QShortcut(QKeySequence("Ctrl+F"), self, activated=self.focus_search)
+        QShortcut(QKeySequence("F3"), self, activated=self.find_received)
+        QShortcut(QKeySequence("Shift+F3"), self, activated=lambda: self.find_received(backward=True))
+        clear_search = QShortcut(QKeySequence("Escape"), self.search_edit, activated=self.search_edit.clear)
+        clear_search.setContext(Qt.WidgetShortcut)
 
         save_bar = QHBoxLayout()
         self.export_button = QPushButton("Export cache...")
@@ -241,6 +285,7 @@ class MonitorWindow(QMainWindow):
         layout.addWidget(self.status)
         self.stats = QLabel("RX 0 B  ·  TX 0 B")
         self.stats.setObjectName("muted")
+        self.stats.setWordWrap(True)
         layout.addWidget(self.stats)
         self.setStyleSheet("""
             QMainWindow, QWidget { background: #f5f7fb; color: #23344c; font-family: 'Segoe UI'; font-size: 13px; }
@@ -265,16 +310,86 @@ class MonitorWindow(QMainWindow):
         child = MonitorWindow()
         child.show()
 
+    def focus_search(self):
+        self.search_edit.setFocus()
+        self.search_edit.selectAll()
+
+    def search_changed(self, *_):
+        self.search_timer.stop()
+        self.receive.setExtraSelections([])
+        enabled = bool(self.search_edit.text())
+        self.search_previous.setEnabled(enabled)
+        self.search_next.setEnabled(enabled)
+        self.search_status.setText("Press Enter" if enabled else "Displayed data")
+        if enabled:
+            self.search_timer.start()
+        else:
+            cursor = self.receive.textCursor()
+            cursor.clearSelection()
+            self.receive.setTextCursor(cursor)
+
+    def search_display_changed(self):
+        # No full-document rescans on incoming traffic. Cursor selections follow
+        # edits; discard a highlight if its data has been evicted or reformatted.
+        if self.search_edit.text():
+            self.search_status.setText("Data updated")
+            for selection in self.receive.extraSelections():
+                actual = selection.cursor.selectedText()
+                query = self.search_edit.text()
+                matches = actual == query if self.search_case.isChecked() else actual.casefold() == query.casefold()
+                if not matches:
+                    self.receive.setExtraSelections([])
+                    break
+
+    def find_received(self, backward=False, restart=False):
+        self.search_timer.stop()
+        query = self.search_edit.text()
+        if not query:
+            self.focus_search()
+            return False
+        flags = QTextDocument.FindFlags()
+        if self.search_case.isChecked():
+            flags |= QTextDocument.FindCaseSensitively
+        if backward:
+            flags |= QTextDocument.FindBackward
+        document = self.receive.document()
+        cursor = self.receive.textCursor()
+        origin = (cursor.selectionStart() if backward else cursor.selectionEnd())
+        if restart:
+            origin = 0
+        found = document.find(query, origin, flags)
+        wrapped = False
+        if found.isNull() and not restart:
+            origin = document.characterCount() - 1 if backward else 0
+            found = document.find(query, origin, flags)
+            wrapped = not found.isNull()
+        if found.isNull():
+            self.receive.setExtraSelections([])
+            self.search_status.setText("Not found")
+            return False
+        self.autoscroll.setChecked(False)
+        self.receive.setTextCursor(found)
+        self.receive.ensureCursorVisible()
+        highlight = QTextEdit.ExtraSelection()
+        highlight.cursor = found
+        highlight.format.setBackground(QColor("#dbeafe"))
+        self.receive.setExtraSelections([highlight])
+        self.search_status.setText("Found (wrapped)" if wrapped else "Found")
+        self.search_status.setToolTip("Auto scroll is off to keep the match visible. Enable Auto scroll to follow new data. Receiving and recording continue.")
+        return True
+
     def refresh_ports(self, identify=True):
         if self.port_scan:
             self.scan_stop.set()
             self.refresh.setText("Canceling...")
             return
+        if self.pending_open is not None:
+            return
         self.port_scan = True
         self.scan_identify = identify
         self.scan_stop.clear()
         self.refresh.setText("Cancel scan")
-        excluded = {w.active_port for w in self.windows if w.session.is_alive()}
+        excluded = {w.active_port for w in self.windows if w.session.is_alive() or w.pending_open is not None}
 
         def scan():
             try:
@@ -298,25 +413,42 @@ class MonitorWindow(QMainWindow):
         else:
             self.identity_label.setText("Device identity: not queried; click Scan devices")
 
-    def apply_baudrate(self):
+    def commit_baudrate(self):
+        if not self.connected or self.connecting or self.closing or self.baud_pending or self.session.stop_event.is_set():
+            return
         try:
             rate = validate_baud(self.baud.currentText().strip())
+            if rate == self.session.current_baud:
+                self.baud.setCurrentText(str(rate))
+                self.baud_label.setText("Baud rate")
+                return
             self.session.set_baudrate(rate)
             self.baud_pending = True
-            self.apply_baud.setEnabled(False)
-            self.send_button.setEnabled(False)
+            self.baud_label.setText("Baud rate (switching)")
+            self.status.setStyleSheet("")
+            self.status.setText(f"Switching to {rate} baud...")
+            self.update_controls()
         except Exception as exc:
-            self.show_error(error_text(exc))
+            self.baud.setCurrentText(str(self.session.current_baud))
+            self.baud_label.setText("Baud rate")
+            self.show_error(f"{error_text(exc)}. Current setting: {self.session.current_baud} baud.")
 
     def update_controls(self):
-        self.apply_baud.setEnabled(self.connected and not self.closing and not self.baud_pending)
-        self.baud.setEnabled(not self.closing)
-        self.send_button.setEnabled(self.connected and not self.baud_pending and not self.closing)
-        self.refresh.setEnabled(not self.closing)
+        closing_port = self.connected and self.session.stop_event.is_set()
+        self.baud.setEnabled(not (self.closing or self.connecting or self.baud_pending or closing_port))
+        self.send_button.setEnabled(self.connected and not (self.baud_pending or self.closing or closing_port))
+        self.refresh.setEnabled(not self.closing and self.pending_open is None)
 
     def connected_status(self):
+        self.status.setToolTip("")
         self.status.setStyleSheet("color: #14745e;")
-        self.status.setText(f"● Connected {self.active_port}  ·  {self.session.current_baud} baud  ·  {self.bits.currentText()}{self.parity.currentText()[0]}{self.stopbits.currentText()}")
+        baud_text = f"{self.session.current_baud} baud"
+        if self.session.baud_reported is False:
+            baud_text += " (USB CDC; driver reports 0)"
+            self.status.setToolTip(
+                "The port accepted configuration and reports 0 baud. Native USB CDC ports transfer at USB speed without a physical UART baud rate."
+            )
+        self.status.setText(f"● Connected {self.active_port}  ·  {baud_text}  ·  {self.bits.currentText()}{self.parity.currentText()[0]}{self.stopbits.currentText()}")
 
     def selected_port(self):
         text = self.port.currentText().strip()
@@ -327,29 +459,89 @@ class MonitorWindow(QMainWindow):
 
     def toggle_port(self):
         if self.connected or self.connecting:
+            if self.pending_open is not None:
+                self.pending_open = None
+                self.connecting = False
+                self.baud_label.setText("Baud rate (next open)")
+                self.open_button.setText("Open port")
+                self.open_button.setEnabled(not self.closing)
+                for control in self.config_controls:
+                    control.setEnabled(not self.closing)
+                self.status.setStyleSheet("")
+                self.status.setText("● Port closed")
+                self.update_controls()
+                return
             self.session.close()
             self.status.setText("Closing port...")
             self.open_button.setEnabled(False)
             self.send_button.setEnabled(False)
             return
         try:
-            if any(w.port_scan and w.scan_identify for w in self.windows):
-                raise ValueError("Identity scan is running. Wait or cancel it before opening a port.")
             port = self.selected_port()
             if not port:
                 raise ValueError("Select or enter a serial port, for example COM3")
             baud = validate_baud(self.baud.currentText().strip())
-            self.session.open(dict(port=port, baudrate=baud, bytesize=int(self.bits.currentText()),
-                                   parity=self.parity.currentText()[0], stopbits=float(self.stopbits.currentText())))
-            self.active_port = port
         except Exception as exc:
             self.show_error(error_text(exc))
             return
+        scan = self.identities.get(port)
+        metadata = asdict(scan.identity) if scan and scan.identity else None
+        config = dict(port=port, baudrate=baud, bytesize=int(self.bits.currentText()),
+                      parity=self.parity.currentText()[0], stopbits=float(self.stopbits.currentText()))
+        scanning = [w for w in self.windows if w.port_scan]
+        if scanning:
+            had_identify = any(w.scan_identify for w in scanning)
+            for window in scanning:
+                window.scan_stop.set()
+                if window.scan_identify:
+                    window.refresh.setText("Canceling...")
+            self.pending_open = (config, metadata, had_identify)
+            self.active_port = port
+            self.connecting = True
+            self.status.setStyleSheet("")
+            self.status.setText(f"● Stopping scan, opening {port} at {baud} baud...")
+            self.baud_label.setText("Baud rate (opening)")
+            self.open_button.setText("Cancel open")
+            for control in self.config_controls:
+                control.setEnabled(False)
+            self.update_controls()
+            return
+        self._begin_open(config, metadata, retry_initial_open=0)
+
+    def _begin_open(self, config, metadata, retry_initial_open=0):
+        try:
+            self.session.open(config, device_metadata=metadata, retry_initial_open=retry_initial_open)
+            self.active_port = config["port"]
+        except Exception as exc:
+            self.connecting = False
+            self.baud_label.setText("Baud rate (next open)")
+            self.open_button.setText("Open port")
+            for control in self.config_controls:
+                control.setEnabled(not self.closing)
+            self.update_controls()
+            self.show_error(error_text(exc))
+            return
         self.connecting = True
-        self.status.setText(f"● Opening {port}…")
+        self.update_controls()
+        self.status.setStyleSheet("")
+        self.status.setText(f"● Opening {config['port']} at {config['baudrate']} baud…")
+        self.baud_label.setText("Baud rate (opening)")
         self.open_button.setText("Cancel open")
         for control in self.config_controls:
             control.setEnabled(False)
+
+    def _try_pending_open(self):
+        if self.pending_open is None or self.closing:
+            return
+        if any(w.port_scan for w in self.windows):
+            return
+        config, metadata, had_identify = self.pending_open
+        self.pending_open = None
+        if metadata is None:
+            scan = self.identities.get(config["port"])
+            if scan and scan.identity:
+                metadata = asdict(scan.identity)
+        self._begin_open(config, metadata, retry_initial_open=5 if had_identify else 0)
 
     def send_data(self):
         if not self.connected or not self.send_button.isEnabled():
@@ -367,6 +559,7 @@ class MonitorWindow(QMainWindow):
 
     def rebuild_display(self, *_):
         self.receive.clear()
+        self.receive.setExtraSelections([])
         self.render_queue.clear()
         self._reset_decoders()
         if not self.pause.isChecked():
@@ -400,7 +593,10 @@ class MonitorWindow(QMainWindow):
         # Group runs by direction to reduce QTextDocument calls under load.
         group = []
         direction = None
+        show_sent = self.show_sent.isChecked()
         for record in records:
+            if not show_sent and record.direction == "TX":
+                continue
             if direction is not None and record.direction != direction:
                 self._insert_group(cursor, direction, group)
                 group = []
@@ -423,7 +619,7 @@ class MonitorWindow(QMainWindow):
     @staticmethod
     def _insert_group(cursor, direction, group):
         fmt = QTextCharFormat()
-        fmt.setForeground(QColor("#14745e" if direction == "RX" else "#245bb4"))
+        fmt.setForeground(QColor("#14745e" if direction == "RX" else "#c62828"))
         cursor.insertText("".join(group), fmt)
 
     def toggle_recording(self):
@@ -487,8 +683,11 @@ class MonitorWindow(QMainWindow):
             self.open_button.setText("Close port")
             self.active_port = detail
             self.baud_pending = False
+            self.baud.setCurrentText(str(self.session.current_baud))
+            self.baud_label.setText("Baud rate")
             self.connected_status()
         elif kind == "closed":
+            self.baud_label.setText("Baud rate (next open)")
             self.connected = self.connecting = False
             self.baud_pending = False
             self.send_button.setEnabled(False)
@@ -499,19 +698,25 @@ class MonitorWindow(QMainWindow):
             if "#b52937" not in self.status.styleSheet():
                 self.status.setStyleSheet("")
                 self.status.setText("● Port closed")
+            else:
+                self.show_error("Port closed. " + self.status.text().removeprefix("● "))
         elif kind == "baud_changed":
-            if detail["source"] == "manual":
-                self.baud_pending = False
-            if not self.baud.lineEdit().hasFocus() or detail["source"] == "manual":
-                self.baud.setCurrentText(str(detail["baudrate"]))
+            self.baud_pending = False
+            self.baud_label.setText("Baud rate")
+            self.baud.setCurrentText(str(detail["baudrate"]))
             if self.connected:
                 self.connected_status()
         elif kind == "baud_error":
             self.baud_pending = False
+            self.baud_label.setText("Baud rate")
+            self.baud.setCurrentText(str(self.session.current_baud))
             self.show_error(detail)
         elif kind == "reconnecting":
             self.connected = False
             self.connecting = True
+            self.baud_pending = False
+            self.baud_label.setText("Baud rate (retry)")
+            self.baud.setCurrentText(str(self.session.current_baud))
             self.send_button.setEnabled(False)
             self.open_button.setText("Close port")
             self.status.setStyleSheet("color: #a26012;")
@@ -585,6 +790,7 @@ class MonitorWindow(QMainWindow):
                 except queue.Empty:
                     break
                 self.handle_event(kind, detail)
+        self._try_pending_open()
         self.update_controls()
         records, dropped = self.session.display.drain(65536, 256)
         self.screen_dropped += dropped
@@ -606,8 +812,14 @@ class MonitorWindow(QMainWindow):
                 self._reset_decoders()
             self.append_render(render)
         rx, tx = self.session.counters()
+        rx_rate, tx_rate = self.rate_meter.update(rx, tx)
         extra = f"  ·  Display skipped {self.screen_dropped:,} B (recording is separate)" if self.screen_dropped else ""
-        self.stats.setText(f"RX {rx:,} B  ·  TX {tx:,} B  ·  Cache {self.history_bytes:,} / 1,048,576 B  ·  Evicted {self.history_trimmed:,} B" + extra)
+        self.stats.setText(f"RX {rx:,} B  ({format_rate(rx_rate)})  ·  TX {tx:,} B  ({format_rate(tx_rate)})"
+                           f"  ·  Cache {self.history_bytes / 1024:.0f} / 1,024 KiB" + extra)
+        self.stats.setToolTip(f"Rates use received/written bytes over actual elapsed time, updated every 0.5 s."
+                             f"\nPause, search and Clear cache do not reset totals or rates."
+                             f"\nCache {self.history_bytes:,} B; evicted {self.history_trimmed:,} B."
+                             f"\nDisplay skipped {self.screen_dropped:,} B. Recording is independent.")
         if self.closing and not self.session.is_alive():
             # Keep the recorder attached until the final in-flight read returns.
             self.session.stop_recording()
@@ -617,18 +829,20 @@ class MonitorWindow(QMainWindow):
     def closeEvent(self, event):
         if not self.closing:
             self.closing = True
+            self.pending_open = None
             self.scan_stop.set()
             self.session.close()
             if not self.session.is_alive():
                 self.session.stop_recording()
             self.connected = self.connecting = False
-            for widget in [*self.config_controls, self.baud, self.apply_baud, self.refresh, self.open_button, self.send_button, self.record_button, self.export_button, self.new_window]:
+            for widget in [*self.config_controls, self.baud, self.refresh, self.open_button, self.send_button, self.record_button, self.export_button, self.new_window]:
                 widget.setEnabled(False)
         if self.session.busy() or self.exporting or self.port_scan:
             event.ignore()
             self.status.setText("● Closing the connection and finishing files. Please wait...")
             return
         self.timer.stop()
+        self.search_timer.stop()
         self.windows.discard(self)
         event.accept()
 

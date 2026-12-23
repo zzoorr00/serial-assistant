@@ -29,6 +29,22 @@ output.mkdir(exist_ok=True)
 results = {}
 
 
+def select_preset(combo, rate):
+    QApplication.setActiveWindow(combo.window())
+    combo.setFocus()
+    wait_for(combo.hasFocus)
+    combo.showPopup()
+    view = combo.view()
+    item = combo.model().index(combo.findText(rate), 0)
+    assert item.isValid()
+    # Wait for native popup layout and the initial mouse-release guard before scrolling.
+    wait_for(view.isVisible)
+    QTest.qWait(QApplication.doubleClickInterval() + 50)
+    view.scrollTo(item)
+    wait_for(lambda: view.viewport().rect().contains(view.visualRect(item).center()))
+    QTest.mouseClick(view.viewport(), Qt.LeftButton, pos=view.visualRect(item).center())
+
+
 def wait_for(predicate, timeout=6):
     end = time.monotonic() + timeout
     while time.monotonic() < end:
@@ -63,7 +79,12 @@ target = [115200]
 opened, writes = [], []
 class Port:
     in_waiting = 12
-    def __init__(self, baud): self.baudrate = baud
+    def __init__(self, baud): self._baud = baud
+    @property
+    def baudrate(self): return self._baud
+    @baudrate.setter
+    def baudrate(self, rate):
+        self._baud = 57600 if rate == 123456 else rate
     def open(self): opened.append(self)
     def read(self, size):
         time.sleep(0.008)
@@ -112,17 +133,15 @@ with patch("main.scan_ports", scanner), tempfile.TemporaryDirectory() as temp:
         assert folder_dialog.call_args.kwargs["options"] & QFileDialog.DontUseNativeDialog
     wait_for(lambda: window.recording)
     writer = window.session.writers[-1]
+    window.baud.setCurrentText("921600")
     QTest.mouseClick(window.open_button, Qt.LeftButton)
     wait_for(lambda: window.connected)
-    assert window.baud.isEnabled() and window.apply_baud.isEnabled()
+    assert window.baud.isEnabled() and opened[0].baudrate == 921600
+    assert window.baud.currentText() == "921600" and "921600 baud" in window.status.text()
+    assert not any(button.text() == "Apply" for button in window.findChildren(QPushButton))
     assert not window.bits.isEnabled()
     target[0] = 921600
-    window.baud.setCurrentText("921600")
-    QTest.mouseClick(window.apply_baud, Qt.LeftButton)
-    wait_for(lambda: window.session.current_baud == 921600 and not window.baud_pending)
-    assert len(opened) == 1
-    assert "921600 baud" in window.status.text()
-    results["manual_baud_applies_without_reopening_handle"] = True
+    results["opened_at_selected_921600"] = True
 
     # Incoming rate announcements never change the host baud automatically.
     target[0] = 2000000
@@ -160,18 +179,35 @@ with patch("main.scan_ports", scanner), tempfile.TemporaryDirectory() as temp:
     wait_for(lambda: bool(writes))
     assert writes == [(921600, b"v")]
     target[0] = 115200
-    window.baud.setCurrentText("115200")
-    QTest.mouseClick(window.apply_baud, Qt.LeftButton)
+    select_preset(window.baud, "115200")
     wait_for(lambda: window.session.current_baud == 115200 and not window.baud_pending)
     assert len(opened) == 1
-    results["repeated_manual_apply_uses_same_handle"] = True
-
-    window.baud.setCurrentText("bad")
-    QTest.mouseClick(window.apply_baud, Qt.LeftButton)
-    assert window.connected and window.session.current_baud == 115200
-    window.baud.setCurrentText("115200")
-    QTest.mouseClick(window.apply_baud, Qt.LeftButton)
-    wait_for(lambda: not window.baud_pending)
+    assert "115200 baud" in window.status.text()
+    edit = window.baud.lineEdit()
+    for text, key in (("345678", Qt.Key_Return), ("765432", Qt.Key_Tab), ("bad", Qt.Key_Return)):
+        previous = opened[0].baudrate
+        QApplication.setActiveWindow(window)
+        window.baud.setFocus()
+        wait_for(edit.hasFocus)
+        edit.selectAll()
+        QTest.keyClicks(edit, text)
+        QTest.qWait(70)
+        assert opened[0].baudrate == previous
+        QTest.keyClick(edit, key)
+        expected = previous if text == "bad" else int(text)
+        wait_for(lambda: window.baud.currentText() == str(expected) and
+                 opened[0].baudrate == expected and not window.baud_pending)
+        assert f"{expected} baud" in window.status.text()
+    assert len(opened) == 1
+    results["preset_enter_tab_and_invalid_input_on_same_handle"] = True
+    window.baud.setFocus()
+    edit.selectAll()
+    QTest.keyClicks(edit, "123456")
+    QTest.keyClick(edit, Qt.Key_Return)
+    wait_for(lambda: not window.baud_pending and "reports 57600" in window.status.text())
+    assert opened[0].baudrate == 765432 and window.baud.currentText() == "765432"
+    assert "kept 765432" in window.status.text()
+    results["driver_mismatch_shows_reason_and_verified_previous_rate"] = True
 
     scan_started.clear()
     hold_scan[0] = True
@@ -201,6 +237,95 @@ with patch("main.scan_ports", scanner), tempfile.TemporaryDirectory() as temp:
     assert "BAUD" in log and "AUTO" not in log
     assert (writer.directory / "tx.bin").read_bytes() == b"v"
     results["close_cancels_scan_and_finishes_recording"] = True
+
+    # Native USB CDC ports accept configuration and report 0 baud via GetCommState.
+    cdc_writes = []
+    class ZeroBaudPort:
+        in_waiting = 0
+        def __init__(self, baud): self.applied = [baud]
+        @property
+        def baudrate(self): return 0
+        @baudrate.setter
+        def baudrate(self, rate): self.applied.append(rate)
+        def open(self): pass
+        def read(self, size): time.sleep(0.005); return b""
+        def write(self, data): cdc_writes.append((self.applied[-1], data)); return len(data)
+        def close(self): pass
+
+    cdc_window = MonitorWindow()
+    cdc_window.show()
+    wait_for(lambda: not cdc_window.port_scan)
+    cdc_window.session.factory = lambda *a, **k: ZeroBaudPort(k["baudrate"])
+    cdc_window.port.setCurrentIndex(cdc_window.port.findData("COM51"))
+    cdc_window.baud.setCurrentText("115200")
+    QTest.mouseClick(cdc_window.open_button, Qt.LeftButton)
+    wait_for(lambda: cdc_window.connected)
+    assert "115200 baud (USB CDC; driver reports 0)" in cdc_window.status.text(), cdc_window.status.text()
+    assert "Native USB CDC" in cdc_window.status.toolTip()
+    cdc_window.send_edit.setPlainText("ping")
+    QTest.mouseClick(cdc_window.send_button, Qt.LeftButton)
+    wait_for(lambda: bool(cdc_writes))
+    assert cdc_writes == [(115200, b"ping")]
+    select_preset(cdc_window.baud, "921600")
+    wait_for(lambda: cdc_window.session.current_baud == 921600 and not cdc_window.baud_pending)
+    assert cdc_window.connected
+    assert "921600 baud (USB CDC; driver reports 0)" in cdc_window.status.text(), cdc_window.status.text()
+    cdc_window.close()
+    wait_for(lambda: cdc_window not in MonitorWindow.windows)
+    results["native_usb_cdc_zero_baud_open_and_switch"] = True
+
+    # Clicking Open port during an active scan auto-cancels the scan and opens the port.
+    import serial
+    scan_open_attempts = [0]
+    class TransientBusyPort:
+        in_waiting = 0
+        baudrate = 115200
+        def open(self):
+            scan_open_attempts[0] += 1
+            if scan_open_attempts[0] <= 2:
+                raise serial.SerialException("transient busy")
+        def read(self, size):
+            time.sleep(0.005)
+            return b""
+        def close(self):
+            pass
+
+    scan_open_win = MonitorWindow()
+    scan_open_win.show()
+    wait_for(lambda: not scan_open_win.port_scan)
+    scan_open_win.session.factory = lambda *a, **k: TransientBusyPort()
+    scan_started.clear()
+    hold_scan[0] = True
+    QTest.mouseClick(scan_open_win.refresh, Qt.LeftButton)
+    wait_for(scan_started.is_set)
+    assert scan_open_win.port_scan
+    scan_open_win.port.setCurrentIndex(scan_open_win.port.findData("COM51"))
+    QTest.mouseClick(scan_open_win.open_button, Qt.LeftButton)
+    assert scan_open_win.scan_stop.is_set()
+    hold_scan[0] = False
+    wait_for(lambda: not scan_open_win.port_scan and scan_open_win.connected)
+    assert scan_open_attempts[0] == 3
+    assert "#b52937" not in scan_open_win.status.styleSheet()
+    QTest.mouseClick(scan_open_win.open_button, Qt.LeftButton)
+    wait_for(lambda: not scan_open_win.connected and not scan_open_win.session.is_alive())
+
+    # Clicking Cancel open while waiting for a scan to stop aborts opening cleanly.
+    scan_started.clear()
+    hold_scan[0] = True
+    QTest.mouseClick(scan_open_win.refresh, Qt.LeftButton)
+    wait_for(scan_started.is_set)
+    QTest.mouseClick(scan_open_win.open_button, Qt.LeftButton)
+    assert scan_open_win.pending_open is not None
+    assert scan_open_win.open_button.text() == "Cancel open"
+    QTest.mouseClick(scan_open_win.open_button, Qt.LeftButton)
+    assert scan_open_win.pending_open is None
+    assert scan_open_win.open_button.text() == "Open port"
+    hold_scan[0] = False
+    wait_for(lambda: not scan_open_win.port_scan)
+    assert not scan_open_win.connected and not scan_open_win.session.is_alive()
+    scan_open_win.close()
+    wait_for(lambda: scan_open_win not in MonitorWindow.windows)
+    results["open_during_scan_auto_cancels_and_opens"] = True
 
 (output / "feature_results.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
 print(json.dumps(results, indent=2))

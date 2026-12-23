@@ -52,20 +52,32 @@ def close_window(window):
 output = Path(__file__).resolve().parents[1] / "test-output"
 output.mkdir(exist_ok=True)
 
-# Repeated blocks of a direction have only one direction label, across UI ticks.
+# Text and HEX use color alone. Hiding TX rerenders cached data without splitting RX.
 labels = MonitorWindow()
 labels.timestamps.setChecked(False)
-labels.append_render([Record(1, "RX", b"first")])
-labels.append_render([Record(2, "RX", b"second"), Record(3, "TX", b"sent"), Record(4, "TX", b"again"), Record(5, "RX", b"reply")])
-text = labels.receive.toPlainText()
-assert text.count("RX") == 2 and text.count("TX") == 1, text
-labels.receive.clear()
+assert labels.show_sent.isChecked()
+for direction, data in (("RX", b"fir"), ("TX", b"go"), ("RX", b"st")):
+    labels.session._record(direction, data)
+    wait_for(lambda: not labels.session.display.size and not labels.render_queue.size)
+assert labels.receive.toPlainText() == "fir\ngo\nst"
+cursor = QTextCursor(labels.receive.document())
+for position, color in ((1, "#14745e"), (5, "#c62828"), (8, "#14745e")):
+    cursor.setPosition(position)
+    assert cursor.charFormat().foreground().color().name() == color
+labels.show_sent.setChecked(False)
+wait_for(lambda: labels.receive.toPlainText() == "first")
+labels.session._record("TX", b"again")
+labels.session._record("RX", b"!")
+wait_for(lambda: labels.receive.toPlainText() == "first!")
 labels.hex_view.setChecked(True)
-labels.append_render([Record(1, "RX", b"\x01"), Record(2, "RX", b"\x02"), Record(3, "TX", b"\x03"), Record(4, "RX", b"\x04")])
-text = labels.receive.toPlainText()
-assert text.count("RX") == 2 and text.count("TX") == 1, text
+wait_for(lambda: labels.receive.toPlainText() == "66 69 72 73 74 21")
+labels.show_sent.setChecked(True)
+wait_for(lambda: labels.receive.toPlainText() == "66 69 72\n67 6F\n73 74\n61 67 61 69 6E\n21")
+cursor = QTextCursor(labels.receive.document().findBlockByNumber(1))
+cursor.movePosition(QTextCursor.NextCharacter)
+assert cursor.charFormat().foreground().color().name() == "#c62828"
 close_window(labels)
-results["direction_labels_only_on_switch_text_and_hex"] = True
+results["direction_colors_and_sent_visibility_text_and_hex"] = True
 
 # Changing HEX width rerenders cached data and preserves all bytes.
 width_view = MonitorWindow()
@@ -82,7 +94,7 @@ wait_for(lambda: width_view.history_bytes == len(payload) and not width_view.ren
 for width in (20, 47, 90):
     width_view.hex_columns.setValue(width)
     wait_for(lambda: not width_view.render_queue.size)
-    rows = width_view.receive.toPlainText().removeprefix("RX\n").splitlines()
+    rows = width_view.receive.toPlainText().splitlines()
     assert all(len(row.split()) == width for row in rows[:-1]), (width, rows)
     assert len(rows[-1].split()) <= width
     assert "".join("".join(rows).split()) == payload.hex().upper()
@@ -94,12 +106,10 @@ width_view.hex_columns.setValue(20)
 width_view.timestamps.setChecked(True)
 wait_for(lambda: not width_view.render_queue.size)
 rows = width_view.receive.toPlainText().splitlines()
-assert rows[0] == "RX"
-assert all("RX" not in row for row in rows[1:])
 metrics = QFontMetrics(width_view.receive.font())
 assert metrics.horizontalAdvance("00") == metrics.horizontalAdvance("FF") == metrics.horizontalAdvance("11")
 pixel_columns = []
-for index in range(1, min(6, len(rows))):
+for index in range(min(6, len(rows))):
     block = width_view.receive.document().findBlockByNumber(index)
     cursor = QTextCursor(block)
     cursor.setPosition(block.position() + rows[index].index("] ") + 2)
@@ -112,7 +122,7 @@ width_view.hex_view.setChecked(True)
 assert width_view.hex_columns.value() == 20
 close_window(width_view)
 results["hex_width_20_47_90_cached_rerender_and_limits"] = True
-results["hex_headers_separate_and_monospace_pixel_alignment"] = True
+results["hex_timestamps_and_monospace_pixel_alignment"] = True
 
 # Replay fragmented board output across distinct GUI refreshes.
 lines = MonitorWindow()
@@ -130,7 +140,7 @@ assert "waiting..." in text and "FreeBCI V3 8-16 channel" in text
 assert "ADS1299 Device ID2:0x3E" in text
 assert "Loaded commMode from EEPROM: 1" in text
 assert "paired with receiver AA:BB:CC:DD:EE:FF" in text
-assert "\\x0d" not in text and text.count("RX") == 1
+assert "\\x0d" not in text and "RX" not in text
 assert text.count("[") == 12, text
 lines.grab().save(str(output / "gui_lines.png"))
 close_window(lines)
@@ -148,6 +158,7 @@ results["long_unterminated_text_document_bounded"] = True
 
 # UI remains armed during restart; the same close button cancels reconnect.
 class RestartPort:
+    baudrate = 115200
     in_waiting = 1
     def open(self): pass
     def read(self, size): raise OSError("board reset")
@@ -183,6 +194,7 @@ with tempfile.TemporaryDirectory() as temp:
     expected = "Hello 串口\n".encode()
     wait_for(lambda: window.session.counters()[0] == len(expected))
     window.hex_send.setChecked(True)
+    window.show_sent.setChecked(False)
     window.send_edit.setPlainText("00 01 FE FF")
     window.ending.setCurrentIndex(1)
     QTest.mouseClick(window.send_button, Qt.LeftButton)
@@ -192,7 +204,7 @@ with tempfile.TemporaryDirectory() as temp:
     window.hex_view.setChecked(True)
     wait_for(lambda: "FE FF" in window.receive.toPlainText())
     window.timestamps.setChecked(False)
-    wait_for(lambda: window.receive.toPlainText().startswith(("TX\n", "RX\n")))
+    wait_for(lambda: window.receive.toPlainText() == expected.hex(" ").upper())
     window.timestamps.setChecked(True)
     window.pause.setChecked(True)
     window.clear_history()
@@ -230,6 +242,7 @@ with tempfile.TemporaryDirectory() as temp:
 
 # Deliberately faster than common UART links: UI must remain responsive and bounded.
 class StreamPort:
+    baudrate = 2000000
     block = bytes(range(256)) * 16
     def __init__(self):
         self.remaining = 2048  # 8 MiB
@@ -293,6 +306,7 @@ heartbeat.stop()
 # Closing during an in-flight read must retain that last received block in the file.
 read_started = threading.Event()
 class FinalReadPort:
+    baudrate = 115200
     in_waiting = 1
     def open(self): pass
     def read(self, size):

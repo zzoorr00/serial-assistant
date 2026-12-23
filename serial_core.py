@@ -6,13 +6,15 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+import json
+import sys
 import queue
 import threading
 import time
 
 import serial
 from serial.tools import list_ports
-from ui_text import error_text
+from ui_text import APP_NAME, VERSION, error_text
 
 
 def validate_baud(value):
@@ -23,6 +25,29 @@ def validate_baud(value):
     if str(value).strip() != str(rate) or not 1 <= rate <= 12000000:
         raise ValueError("Baud rate must be an integer from 1 to 12000000")
     return rate
+
+
+def verify_port_baud(port, expected):
+    """Confirm the OS setting on native Windows handles (pySerial caches baudrate).
+
+    Returns True when the driver reports the requested baudrate, or False when
+    it accepts configuration and reports 0 (native USB CDC / baud-agnostic).
+    """
+    if sys.platform == "win32" and isinstance(port, serial.Serial):
+        import ctypes
+        from serial import win32
+        dcb = win32.DCB()
+        dcb.DCBlength = ctypes.sizeof(dcb)
+        if not win32.GetCommState(port._port_handle, ctypes.byref(dcb)):
+            raise ValueError(f"Cannot verify {expected} baud: {error_text(ctypes.WinError())}")
+        actual = dcb.BaudRate
+    else:
+        actual = port.baudrate
+    if actual == 0:
+        return False
+    if actual != expected:
+        raise ValueError(f"Requested {expected} baud; the port reports {actual} baud")
+    return True
 
 
 @dataclass(frozen=True)
@@ -44,7 +69,36 @@ class LogNote:
 
     def log_line(self):
         stamp = datetime.fromtimestamp(self.timestamp).isoformat(sep=" ", timespec="milliseconds")
-        return f"# [{stamp}] {self.message}\n"
+        message = self.message.replace("\r", "\\r").replace("\n", "\\n")
+        return f"# [{stamp}] {message}\n"
+
+
+class RateMeter:
+    """Counter deltas over actual monotonic time, independent of GUI rendering."""
+
+    def __init__(self, now=None, interval=0.5):
+        self.last_time = time.monotonic() if now is None else now
+        self.interval = interval
+        self.last_counts = (0, 0)
+        self.rates = (0.0, 0.0)
+
+    def update(self, rx, tx, now=None):
+        now = time.monotonic() if now is None else now
+        elapsed = now - self.last_time
+        if elapsed >= self.interval:
+            self.rates = tuple(max(0, value - old) / elapsed
+                               for value, old in zip((rx, tx), self.last_counts))
+            self.last_counts = (rx, tx)
+            self.last_time = now
+        return self.rates
+
+
+def format_rate(value):
+    if value >= 1024 * 1024:
+        return f"{value / (1024 * 1024):.2f} MiB/s"
+    if value >= 1024:
+        return f"{value / 1024:.1f} KiB/s"
+    return f"{value:.0f} B/s"
 
 
 def encode_send(text: str, hex_mode: bool, encoding: str, ending: str) -> bytes:
@@ -112,6 +166,8 @@ class Recorder(threading.Thread):
         self.failure = ""
         self.ready = threading.Event()
         self.finished = threading.Event()
+        self.written_rx = self.written_tx = 0
+        self.started_at = time.monotonic()
 
     def submit(self, record):
         with self.condition:
@@ -138,7 +194,9 @@ class Recorder(threading.Thread):
                 log = stack.enter_context((self.directory / "session.log").open("x", encoding="utf-8"))
                 rx = stack.enter_context((self.directory / "rx.bin").open("xb"))
                 tx = stack.enter_context((self.directory / "tx.bin").open("xb"))
-                log.write("# SerialMonitor v1.6 debug | HEX / local receive timestamps\n")
+                log.write(f"# {APP_NAME} {VERSION} | HEX / local receive timestamps\n")
+                log.write(f"# START {datetime.now().astimezone().isoformat(timespec='milliseconds')}\n")
+                log.write("# TX means bytes accepted by the serial write API, not device acknowledgement.\n")
                 log.flush()
                 self.ready.set()
                 self.notify("log_started", str(self.directory))
@@ -158,10 +216,17 @@ class Recorder(threading.Thread):
                         log.write(record.log_line())
                         if isinstance(record, Record):
                             (rx if record.direction == "RX" else tx).write(record.data)
+                            if record.direction == "RX":
+                                self.written_rx += len(record.data)
+                            else:
+                                self.written_tx += len(record.data)
                     if time.monotonic() - last_flush >= 0.5:
                         for stream in (log, rx, tx):
                             stream.flush()
                         last_flush = time.monotonic()
+                log.write(f"# END {datetime.now().astimezone().isoformat(timespec='milliseconds')}\n")
+                log.write(f"# SUMMARY recorded RX {self.written_rx} B | TX {self.written_tx} B"
+                          f" | elapsed {time.monotonic() - self.started_at:.3f} s\n")
                 log.write(f"# {'INCOMPLETE: ' + self.failure if self.failure else 'STOP: recording closed normally'}\n")
         except Exception as exc:
             self.failure = f"Recording failed (the file may be incomplete): {error_text(exc)}"
@@ -190,21 +255,34 @@ class SerialSession:
         self.writers = []
         self.rx = self.tx = 0
         self.current_baud = 115200
+        self.baud_reported = None
         self._requested_baud = None
+        self.connection_state = "disconnected"
+        self.connection_config = {}
+        self.device_metadata = {}
 
     def notify(self, kind, detail=""):
         self.events.put((kind, detail))
 
-    def open(self, config):
+    def open(self, config, device_metadata=None, retry_initial_open=0):
         if self.is_alive():
             raise RuntimeError("The previous connection is still closing; please wait")
         self.stop_event.clear()
         self.baud_changing_event.clear()
         with self.lock:
+            self.baud_reported = None
             self._requested_baud = None
+            self.connection_config = dict(config)
+            self.device_metadata = dict(device_metadata or {})
+            self.connection_state = "opening"
+            if self.recorder:
+                self.recorder.submit(LogNote(time.time(), "OPEN REQUEST " + self._context_locked()))
         while not self.send_queue.empty():
             self.send_queue.get_nowait()
-        self.thread = threading.Thread(target=self._run, args=(dict(config),), name="serial-io", daemon=True)
+        self.thread = threading.Thread(
+            target=self._run, args=(dict(config), max(0, int(retry_initial_open))),
+            name="serial-io", daemon=True,
+        )
         self.thread.start()
 
     def is_alive(self):
@@ -215,7 +293,7 @@ class SerialSession:
             if self.stop_event.is_set() or not self.connected_event.is_set():
                 raise RuntimeError("The port is not connected; open it or wait for the device to return")
             if self.baud_changing_event.is_set():
-                raise RuntimeError("Baud rate change is pending; wait for Apply to finish")
+                raise RuntimeError("Wait for the port to confirm the baud rate")
             try:
                 self.send_queue.put_nowait(data)
             except queue.Full:
@@ -242,10 +320,36 @@ class SerialSession:
             if self.recorder:
                 self.recorder.submit(LogNote(time.time(), message))
 
+    def _context_locked(self):
+        config = self.connection_config
+        context = {
+            "state": self.connection_state,
+            "port": config.get("port"),
+            "baudrate": config.get("baudrate", 115200),
+            "baud_reported": self.baud_reported,
+            "bytesize": config.get("bytesize", 8),
+            "parity": config.get("parity", "N"),
+            "stopbits": config.get("stopbits", 1),
+            "dtr": False, "rts": False,
+            "rtscts": bool(config.get("rtscts", False)),
+            "xonxoff": bool(config.get("xonxoff", False)),
+            "dsrdtr": bool(config.get("dsrdtr", False)),
+            "device": self.device_metadata or None,
+        }
+        return json.dumps(context, ensure_ascii=True, sort_keys=True)
+
+    def _set_state(self, state, message):
+        with self.lock:
+            self.connection_state = state
+            if self.recorder:
+                self.recorder.submit(LogNote(time.time(), message + " " + self._context_locked()))
+
     def _disconnected(self):
         with self.lock:
             self.connected_event.clear()
             self.baud_changing_event.clear()
+            self.baud_reported = None
+            self._requested_baud = None
             # Never replay stale commands after a board reset.
             while not self.send_queue.empty():
                 self.send_queue.get_nowait()
@@ -273,7 +377,7 @@ class SerialSession:
             writer = Recorder(Path(directory), self.notify)
             self.recorder = writer
             self.writers.append(writer)
-            writer.submit(LogNote(time.time(), f"CURRENT HOST BAUD {self.current_baud}"))
+            writer.submit(LogNote(time.time(), "CONTEXT " + self._context_locked()))
             writer.start()
         return writer
 
@@ -286,43 +390,56 @@ class SerialSession:
     def busy(self):
         return self.is_alive() or any(not w.finished.is_set() for w in self.writers)
 
-    def _run(self, config):
+    def _run(self, config, retry_initial_open=0):
         try:
             name = config.pop("port")
+            config.setdefault("baudrate", 115200)
             # Native device names and the explicitly exposed local loopback only.
             if "://" in name and name != "loop://":
                 raise ValueError("Only local serial ports and loop:// are supported")
             opened_once = False
             waiting = False
+            initial_retries_left = max(0, int(retry_initial_open))
             while not self.stop_event.is_set():
                 port = None
                 retry = False
                 try:
-                    self.current_baud = int(config.get("baudrate", 115200))
                     port = self.factory(name, do_not_open=True, timeout=0.03, write_timeout=0.5, **config)
                     port.dtr = False
                     port.rts = False
                     port.open()
                     if self.stop_event.is_set():
                         break
+                    reported = verify_port_baud(port, config["baudrate"])
+                    with self.lock:
+                        self.current_baud = config["baudrate"]
+                        self.baud_reported = reported
+                    self._set_state("connected", "RECONNECTED" if opened_once else "CONNECTED")
+                    if not reported:
+                        self._note(f"Driver accepted {config['baudrate']} baud and reports 0 baud (native USB CDC / baud-agnostic port)")
                     self.connected_event.set()
                     opened_once = True
                     waiting = False
                     self.notify("opened", name)
-                    self._note(f"OPEN {name} BAUD {self.current_baud}")
                     self._transfer(port, config)
                 except serial.SerialTimeoutException as exc:
                     # A timed-out command may be partially sent. Do not replay it.
                     if not self.stop_event.is_set():
+                        self._note(f"WRITE TIMEOUT {error_text(exc)}; some bytes may already have been sent")
                         self.notify("error", f"Write timed out: {error_text(exc)}\nSome bytes may already have been sent. Check the device and reopen the port.")
                 except (serial.SerialException, OSError) as exc:
                     if not self.stop_event.is_set():
                         if opened_once:
                             retry = True
                             if not waiting:
+                                self._set_state("reconnecting", f"DISCONNECTED: {error_text(exc)}; pending sends canceled; retrying every {self.reconnect_interval:g} s")
                                 self.notify("reconnecting", f"{name} disconnected; waiting to reconnect when the device returns.\n{error_text(exc)}\nUnfinished sends were canceled.")
                             waiting = True
+                        elif initial_retries_left > 0:
+                            initial_retries_left -= 1
+                            retry = True
                         else:
+                            self._note(f"OPEN FAILED: {error_text(exc)}")
                             self.notify("error", f"{error_text(exc)}\nCheck port access, device connection and serial settings.")
                 finally:
                     self._disconnected()
@@ -331,12 +448,15 @@ class SerialSession:
                             port.close()
                         except Exception:
                             pass
-                if not retry or self.stop_event.wait(self.reconnect_interval):
+                delay = 0.08 if (retry and not opened_once) else self.reconnect_interval
+                if not retry or self.stop_event.wait(delay):
                     break
         except Exception as exc:
             if not self.stop_event.is_set():
+                self._note(f"ERROR: {error_text(exc)}")
                 self.notify("error", error_text(exc))
         finally:
+            self._set_state("disconnected", "CLOSED: requested" if self.stop_event.is_set() else "CLOSED: error")
             self._disconnected()
             self.stop_event.set()
             self.notify("closed")
@@ -345,20 +465,30 @@ class SerialSession:
         previous = self.current_baud
         try:
             port.baudrate = rate
+            reported = verify_port_baud(port, rate)
         except (ValueError, OSError, serial.SerialException) as exc:
             try:
                 port.baudrate = previous
+                prev_reported = verify_port_baud(port, previous)
             except Exception as rollback:
-                raise serial.SerialException(f"Unable to restore port settings: {error_text(rollback)}") from exc
-            self.baud_changing_event.clear()
+                raise ValueError(f"Cannot set {rate} baud: {error_text(exc)}. "
+                                 f"Cannot confirm previous {previous} baud: {error_text(rollback)}") from exc
+            with self.lock:
+                self.baud_reported = prev_reported
+                self.baud_changing_event.clear()
+            self._note(f"BAUD REJECTED {rate}; kept {previous}: {error_text(exc)}")
             self.notify("baud_error", f"Cannot apply {rate}; kept {previous}. {error_text(exc)}")
             return False
         with self.lock:
             self.current_baud = rate
+            self.baud_reported = reported
+            self.connection_config["baudrate"] = rate
             self.baud_changing_event.clear()
+            if self.recorder:
+                suffix = " (driver reports 0 baud; native USB CDC)" if not reported else ""
+                self.recorder.submit(LogNote(time.time(), f"BAUD {previous} -> {rate} (manual){suffix}; in-flight bytes may span settings"))
         config["baudrate"] = rate
-        self._note(f"BAUD {previous} -> {rate} (manual); in-flight bytes may span settings")
-        self.notify("baud_changed", {"baudrate": rate, "source": "manual"})
+        self.notify("baud_changed", {"baudrate": rate, "source": "manual", "reported": reported})
         return True
 
     def _transfer(self, port, config):

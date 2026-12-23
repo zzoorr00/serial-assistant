@@ -64,6 +64,10 @@ class CoreTests(unittest.TestCase):
             text = (folder / "session.log").read_text(encoding="utf-8")
             self.assertIn("RX (", text)
             self.assertIn("TX (", text)
+            self.assertIn('"port": "loop://"', text)
+            self.assertIn('"baudrate": 2000000', text)
+            self.assertIn("CLOSED: requested", text)
+            self.assertIn(f"SUMMARY recorded RX {len(payload)} B | TX {len(payload)} B", text)
             self.assertTrue(text.endswith("# STOP: recording closed normally\n"))
             session.open(dict(port="loop://", baudrate=115200))
             until(lambda: any(e[0] == "opened" for e in self.drain_events(session)))
@@ -90,6 +94,7 @@ class CoreTests(unittest.TestCase):
         self.assertEqual([kind for kind, detail in events], ["error", "closed"])
 
         class Unplugged:
+            baudrate = 115200
             in_waiting = 0
             def open(self): pass
             def read(self, size): raise serial.SerialException("unplugged")
@@ -117,6 +122,7 @@ class CoreTests(unittest.TestCase):
         writes = []
 
         class FirstPort:
+            baudrate = 230400
             in_waiting = 1
             def __init__(self): self.first = True
             def open(self): pass
@@ -130,6 +136,7 @@ class CoreTests(unittest.TestCase):
             def close(self): pass
 
         class RecoveredPort:
+            baudrate = 230400
             in_waiting = 1
             def __init__(self): self.first = True
             def open(self): pass
@@ -179,10 +186,16 @@ class CoreTests(unittest.TestCase):
             self.assertFalse(writer.failure)
             self.assertEqual((writer.directory / "rx.bin").read_bytes(), b"beforeafter")
             self.assertEqual((writer.directory / "tx.bin").read_bytes(), b"new")
+            log = (writer.directory / "session.log").read_text(encoding="utf-8")
+            self.assertIn("DISCONNECTED: board restarting", log)
+            self.assertIn("RECONNECTED", log)
+            self.assertIn('"baudrate": 230400', log)
+            self.assertIn("SUMMARY recorded RX 11 B | TX 3 B", log)
 
     def test_no_data_keeps_original_handle_open(self):
         calls = []
         class IdlePort:
+            baudrate = 115200
             in_waiting = 0
             def open(self): pass
             def read(self, size): time.sleep(0.002); return b""
@@ -198,6 +211,7 @@ class CoreTests(unittest.TestCase):
 
     def test_write_timeout_stops_connection(self):
         class TimedOut:
+            baudrate = 115200
             in_waiting = 0
             def open(self): pass
             def read(self, size): time.sleep(0.001); return b""
@@ -222,6 +236,8 @@ class CoreTests(unittest.TestCase):
             self.assertTrue(writer.failure)
             self.assertEqual(notices[-1][0], "log_error")
             self.assertIn("INCOMPLETE", (writer.directory / "session.log").read_text(encoding="utf-8"))
+            self.assertIn("SUMMARY recorded RX 0 B | TX 0 B",
+                          (writer.directory / "session.log").read_text(encoding="utf-8"))
 
     def test_record_open_error_does_not_overwrite(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -27,8 +27,6 @@ class StreamFormatter:
             if self.timestamps:
                 stamp = datetime.fromtimestamp(timestamp).strftime("%H:%M:%S.%f")[:-3]
                 output.append(f"[{stamp}] ")
-            if direction != self.direction:
-                output.append(direction + "  ")
             self.direction = direction
             self.line_start = False
 
@@ -76,13 +74,6 @@ class StreamFormatter:
 
     def _hex(self, record):
         output = []
-        if record.direction != self.direction:
-            if not self.line_start:
-                output.append("\n")
-            output.append(record.direction + "\n")
-            self.direction = record.direction
-            self.line_start = True
-            self.column = 0
         for byte in record.data:
             self._begin(record.direction, record.timestamp, output)
             if self.column:

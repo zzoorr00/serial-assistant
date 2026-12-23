@@ -1,6 +1,9 @@
 """English UI fallbacks for localized system/device metadata; never for payloads."""
 import re
 
+APP_NAME = "FreeBCI Serial Assistant"
+VERSION = "1.9.3"
+
 _CJK = re.compile(r"[\u3400-\u9fff\uf900-\ufaff]")
 
 
